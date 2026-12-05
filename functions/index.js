@@ -1,6 +1,5 @@
 import express from 'express'
 import { isIP } from 'node:net'
-import { pipeline } from 'node:stream/promises'
 import { initializeApp } from 'firebase-admin/app'
 import { getAuth } from 'firebase-admin/auth'
 import { getFirestore, Timestamp } from 'firebase-admin/firestore'
@@ -8,15 +7,14 @@ import { getStorage } from 'firebase-admin/storage'
 import { onRequest } from 'firebase-functions/v2/https'
 import { onSchedule } from 'firebase-functions/v2/scheduler'
 import { error as logError, warn } from 'firebase-functions/logger'
-import { ApiError, DAY, GIB, SHORT_CODE_TTL, codeDeadline, disposition, hash, isShortCode, makeCode, normalizeCode,
-  ownerMatches, validCode, validFile, validId, validOwner, validateDraft } from './protocol.js'
+import { ApiError, DAY, SHORT_CODE_TTL, hash } from './protocol.js'
+import { directApi } from './direct.js'
 
 const PROJECT = process.env.GCLOUD_PROJECT || 'sendsnippet'
 const BUCKET = 'sendsnippet-transfer-eu'
 const REGION = 'europe-west1'
 const EMULATOR = process.env.FUNCTIONS_EMULATOR === 'true'
 const GRACE = 20 * 60_000
-const MISSING = 'This transfer is unavailable. It may have expired, been removed, or still be uploading.'
 const runtime = PROJECT === 'sendsnippet'
   ? { serviceAccount: 'sendsnippet-transfer@sendsnippet.iam.gserviceaccount.com' }
   : {}
@@ -73,196 +71,22 @@ async function limitAccess(req, group, perIp, global, bytes = 0, maxBytes = Infi
   })
 }
 
-function ownerArgs(body) {
-  if (!validId(body?.id) || !validOwner(body?.owner)) throw new ApiError(400, 'Invalid transfer credentials.')
-  return transfers.doc(body.id)
-}
-
-function owned(snap, owner) {
-  const data = snap.data()
-  if (!data || !ownerMatches(owner, data.ownerHash)) throw new ApiError(404, MISSING)
-  return data
-}
-
-function current(data) {
-  if (!data || data.expiresAt <= Date.now() || !['draft', 'ready'].includes(data.state)) {
-    throw new ApiError(404, MISSING)
-  }
-  return data
-}
-
-function receipt(id, data, sender = false) {
-  const item = { id, text: data.text, files: data.files, expiresAt: data.expiresAt }
-  return sender ? { ...item, code: data.code, codeExpiresAt: data.codeExpiresAt ?? data.expiresAt } : item
-}
-
-async function uploadState(id, data) {
-  if (data.state === 'ready') return { transfer: receipt(id, data, true) }
-  const missing = await missingFiles(id, data.files)
-  const token = missing.length ? await auth.createCustomToken('ss-' + id, {
-    ssId: id, ssUntil: data.expiresAt,
-    ssSizes: Object.fromEntries(data.files.map(file => [file.id, file.size])),
-  }) : null
-  return { missing, token }
-}
-
-async function missingFiles(id, files) {
-  const checked = await Promise.all(files.map(async file => {
-    try {
-      const [meta] = await object(id, file.id).getMetadata()
-      return Number(meta.size) === file.size && meta.contentType === 'application/octet-stream' ? null : file.id
-    } catch (err) {
-      if (Number(err.code) === 404) return file.id
-      throw err
-    }
-  }))
-  return checked.filter(id => id !== null)
-}
-
-async function create(req) {
-  const { id, owner, text, lifetime, codeLength, files, total } = validateDraft(req.body)
-  const ref = transfers.doc(id)
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const code = makeCode(codeLength)
-    const codeRef = codes.doc(code)
-    const now = Date.now()
-    const data = await db.runTransaction(async tx => {
-      const [existing, reservation, ip, global] = await tx.getAll(ref, codeRef, ...quotaRefs(req, 'send', now, DAY))
-      if (existing.exists) return current(owned(existing, owner))
-      if (reservation.exists) return null
-      const quotaExpires = (Math.floor(now / DAY) + 1) * DAY + GRACE
-      charge(tx, ip, total, 35, 50 * GIB, quotaExpires)
-      charge(tx, global, total, 1200, 200 * GIB, quotaExpires)
-      const expiresAt = now + (files.length ? DAY : lifetime * 60_000)
-      const transfer = {
-        state: files.length ? 'draft' : 'ready', code, text, files, lifetime,
-        codeExpiresAt: files.length ? null : codeDeadline(code, now, expiresAt),
-        ownerHash: hash(owner), expiresAt, purgeAt: Timestamp.fromMillis(expiresAt + GRACE),
-      }
-      tx.create(ref, transfer)
-      tx.create(codeRef, { id })
-      return transfer
-    })
-    if (data) return uploadState(id, data)
-  }
-  throw new ApiError(503, 'Could not reserve a code. Try again.')
-}
-
-async function complete(req) {
-  const ref = ownerArgs(req.body)
-  const data = current(owned(await ref.get(), req.body.owner))
-  if (data.state === 'ready') return receipt(ref.id, data, true)
-  if ((await missingFiles(ref.id, data.files)).length) {
-    throw new ApiError(409, 'Some files are still uploading. Resume the transfer and try again.')
-  }
-  await Promise.all(data.files.map(file => object(ref.id, file.id).setMetadata({
-    cacheControl: 'private, no-store',
-    contentEncoding: null,
-    metadata: { firebaseStorageDownloadTokens: null },
-  })))
-  return db.runTransaction(async tx => {
-    const latest = current(owned(await tx.get(ref), req.body.owner))
-    if (latest.state === 'ready') return receipt(ref.id, latest, true)
-    const now = Date.now()
-    const expiresAt = now + latest.lifetime * 60_000
-    const codeExpiresAt = codeDeadline(latest.code, now, expiresAt)
-    tx.update(ref, { state: 'ready', expiresAt, codeExpiresAt, purgeAt: Timestamp.fromMillis(expiresAt + GRACE) })
-    return receipt(ref.id, { ...latest, expiresAt, codeExpiresAt }, true)
-  })
-}
-
-async function findTransfer(body) {
-  const code = normalizeCode(body?.code)
-  let id = body?.id
-  const byCode = !validId(id)
-  if (byCode && validCode(code)) id = (await codes.doc(code).get()).get('id')
-  if (!validId(id)) throw new ApiError(404, MISSING)
-  const data = (await transfers.doc(id).get()).data()
-  const now = Date.now()
-  if (data?.state !== 'ready' || data.expiresAt <= now ||
-      (byCode && (data.code !== code || (data.codeExpiresAt ?? data.expiresAt) <= now))) {
-    throw new ApiError(404, MISSING)
-  }
-  return [id, data]
-}
-
-async function receive(req) {
-  if (!validId(req.body?.id) && isShortCode(normalizeCode(req.body?.code))) {
-    await limitAccess(req, 'short-code', 8, 150)
-  } else {
-    await limitAccess(req, 'receive', 120, 12_000)
-  }
-  const [id, data] = await findTransfer(req.body)
-  return receipt(id, data)
-}
-
-async function ticket(req) {
-  if (!validFile(req.body?.file) || !validId(req.body?.id)) throw new ApiError(400, 'Choose a file to download.')
-  const [id, data] = await findTransfer(req.body)
-  const file = data.files.find(file => file.id === req.body.file)
-  if (!file) throw new ApiError(404, 'This file is unavailable.')
-  await limitAccess(req, 'download', 500, 8000, file.size, 800 * GIB)
-  if (EMULATOR) return { url: '/api/local-file/' + id + '/' + file.id }
-  const [url] = await object(id, file.id).getSignedUrl({
-    version: 'v4', action: 'read', expires: Math.min(Date.now() + 15 * 60_000, data.expiresAt),
-    responseDisposition: disposition(file.name),
-    responseType: 'application/octet-stream',
-  })
-  return { url }
-}
-
-async function deleteFiles(id, data) {
-  await Promise.all(data.files.map(file => object(id, file.id).delete({ ignoreNotFound: true })))
-}
-
-async function revoke(req) {
-  const ref = ownerArgs(req.body)
-  const data = await db.runTransaction(async tx => {
-    const latest = owned(await tx.get(ref), req.body.owner)
-    if (latest.state === 'revoked') return latest
-    const now = Date.now()
-    tx.update(ref, { state: 'revoked', text: '', expiresAt: now, purgeAt: Timestamp.fromMillis(now + GRACE) })
-    return latest
-  })
-  try {
-    await deleteFiles(ref.id, data)
-  } catch (err) {
-    warn('Immediate file removal deferred to cleanup.', { id: ref.id, code: err.code })
-  }
-  return { revoked: true }
-}
-
-const operations = { create, complete, receive, ticket, revoke }
-app.get('/api/config', (req, res) => {
-  res.json({
-    projectId: PROJECT, storageBucket: BUCKET, emulator: EMULATOR,
-    apiKey: EMULATOR ? 'local-development' : 'AIzaSyB1flKNwt9Qq6ZZ-vcNYxCyZJ7onC9TMcU',
-  })
-})
+const { cleanDirect, ...operations } = directApi(db, { limitAccess, quotaRefs, charge })
+const legacy = new Set(['create', 'complete', 'receive', 'ticket', 'revoke'])
 app.post('/api/:operation', async (req, res) => {
-  if (!req.is('application/json') || Number(req.get('content-length')) > 450_000) {
-    throw new ApiError(400, 'Expected a JSON request up to 450 KB.')
-  }
   const operation = req.params.operation
+  if (legacy.has(operation)) {
+    throw new ApiError(410, 'SendSnippet now sends directly. Refresh the website or update the Android app.')
+  }
+  if (!req.is('application/json') || (req.rawBody?.length ?? Number(req.get('content-length'))) > 65_536) {
+    throw new ApiError(400, 'Expected a JSON connection setup request up to 64 KiB.')
+  }
   if (!Object.hasOwn(operations, operation)) throw new ApiError(404, 'Unknown request.')
   res.json(await operations[operation](req))
 })
-if (EMULATOR) {
-  app.get('/api/local-file/:id/:file', async (req, res) => {
-    await pipeline((await localDownload(req, res)), res)
-  })
-}
 
-async function localDownload(req, res) {
-  const [id, data] = await findTransfer(req.params)
-  const file = data.files.find(file => file.id === req.params.file)
-  if (!file) throw new ApiError(404, 'This file is unavailable.')
-  res.set({
-    'Content-Type': 'application/octet-stream',
-    'Content-Disposition': disposition(file.name),
-    'Content-Length': String(file.size),
-  })
-  return object(id, file.id).createReadStream()
+async function deleteFiles(id, data) {
+  await Promise.all(data.files.map(file => object(id, file.id).delete({ ignoreNotFound: true })))
 }
 
 app.use((err, req, res, next) => {
@@ -281,6 +105,7 @@ export const cleanTransfers = onSchedule({
   const [expired, staleQuotas] = await Promise.all([
     transfers.where('purgeAt', '<=', now).orderBy('purgeAt').limit(350).get(),
     quotas.where('purgeAt', '<=', now).orderBy('purgeAt').limit(400).get(),
+    cleanDirect(now),
   ])
   for (let start = 0; start < expired.size; start += 8) {
     await Promise.allSettled(expired.docs.slice(start, start + 8).map(async snap => {

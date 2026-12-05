@@ -20,42 +20,13 @@ export async function api(operation, payload, signal) {
   return result
 }
 
-let sdkPromise
-export function uploadClient() {
-  if (!sdkPromise) sdkPromise = loadUploadClient().catch(error => {
-    sdkPromise = undefined
-    throw error
-  })
-  return sdkPromise
-}
-async function loadUploadClient() {
-  const [config, { initializeApp }, a, s] = await Promise.all([
-    api('config'), import('firebase/app'), import('firebase/auth'), import('firebase/storage'),
-  ])
-  const app = initializeApp(config)
-  const auth = a.initializeAuth(app, { persistence: a.inMemoryPersistence })
-  const storage = s.getStorage(app)
-  if (config.emulator) {
-    a.connectAuthEmulator(auth, 'http://' + location.hostname + ':9189', { disableWarnings: true })
-    s.connectStorageEmulator(storage, location.hostname, 9198)
-  }
-  storage.maxUploadRetryTime = 90_000
-  return {
-    connect: token => a.signInWithCustomToken(auth, token),
-    disconnect: () => a.signOut(auth),
-    begin: (id, index, file) => s.uploadBytesResumable(
-      s.ref(storage, 'sendsnippet-v2/' + id + '/' + index), file, {
-        contentType: 'application/octet-stream',
-      }),
-  }
-}
-
 function encodeKey(bytes) {
   return btoa(String.fromCharCode(...bytes))
     .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 }
+export const randomKey = size => encodeKey(crypto.getRandomValues(new Uint8Array(size)))
 export async function keyPair() {
-  const owner = encodeKey(crypto.getRandomValues(new Uint8Array(32)))
+  const owner = randomKey(32)
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(owner))
   return { id: encodeKey(new Uint8Array(digest, 0, 24)), owner }
 }

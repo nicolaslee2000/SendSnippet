@@ -1,12 +1,5 @@
 package com.sendsnippet.app;
 
-import android.content.Context;
-
-import com.google.firebase.FirebaseApp;
-import com.google.firebase.FirebaseOptions;
-import com.google.firebase.auth.FirebaseAuth;
-import com.google.firebase.storage.FirebaseStorage;
-
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -53,26 +46,6 @@ final class TransferApi {
             output.write(buffer, 0, count);
         }
         return new String(output.toByteArray(), StandardCharsets.UTF_8);
-    }
-
-    static synchronized FirebaseApp firebase(Context context) {
-        try { return FirebaseApp.getInstance(); }
-        catch (IllegalStateException noApp) {
-            boolean local = BuildConfig.LOCAL_EMULATOR;
-            FirebaseApp app = FirebaseApp.initializeApp(context.getApplicationContext(), new FirebaseOptions.Builder()
-                    .setProjectId(local ? "demo-sendsnippet" : "sendsnippet")
-                    .setApiKey(local ? "local-development" : "AIzaSyCpCHEMoYUD3R99m1hit_KqDHnwnlCXqR8")
-                    .setApplicationId("1:465404866710:android:044d725ecb81786d9dd2b7")
-                    .setStorageBucket("sendsnippet-transfer-eu").build());
-            FirebaseAuth auth = FirebaseAuth.getInstance(app);
-            FirebaseStorage storage = FirebaseStorage.getInstance(app);
-            if (local) {
-                auth.useEmulator("10.0.2.2", 9189);
-                storage.useEmulator("10.0.2.2", 9198);
-            }
-            storage.setMaxUploadRetryTimeMillis(120_000);
-            return app;
-        }
     }
 
     private TransferApi() {}

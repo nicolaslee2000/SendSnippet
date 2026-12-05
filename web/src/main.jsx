@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowDownToLine, ArrowLeftRight, ArrowRight, ArrowUpRight, Check, ChevronDown,
+  ArrowDownToLine, ArrowLeftRight, ArrowUpRight, Check, ChevronDown,
   Clipboard, Clock3, Code2, Copy, File, FileText, History, Link2, LoaderCircle, LockKeyhole,
   Moon, Pause, Play, Plus, QrCode, Send, Share2, Smartphone, Sun, UploadCloud, X,
 } from 'lucide-react'
@@ -10,9 +10,10 @@ import '@fontsource-variable/dm-sans'
 import '@fontsource-variable/manrope'
 import './styles.css'
 import {
-  api, byteLength, credential, formatCode, fromHash, historyRead, historyWrite, keyPair,
-  limit, sizeLabel, timeLabel, transferLabel, transferLink, uploadClient,
+  byteLength, credential, formatCode, fromHash, historyRead, historyWrite, keyPair,
+  limit, sizeLabel, timeLabel, transferLabel, transferLink,
 } from './transfer.js'
+import { receiveDirect, sendDirect } from './direct.js'
 
 const APK = 'https://github.com/nicolaslee2000/SendSnippet/releases/latest/download/SendSnippet.apk'
 const tabs = [['send', 'Send', Send], ['receive', 'Receive', ArrowDownToLine], ['activity', 'Activity', History]]
@@ -96,22 +97,12 @@ function App() {
       window.history.replaceState(null, '', url)
     }
   }
-  function open(id) {
-    switchTab('receive')
-    setOpenRequest({ id })
-  }
   function toggleTheme() {
     const dark = theme === 'dark' || (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
     const next = dark ? 'light' : 'dark'
     setTheme(next)
     try { localStorage.setItem('sendsnippet.theme', next) } catch { /* Private browsing. */ }
   }
-  async function revoke(row) {
-    await api('revoke', { id: row.id, owner: row.owner })
-    setActivity(rows => rows.filter(item => item.id !== row.id))
-    notify('Transfer revoked')
-  }
-
   return <div className="shell">
     <header className="header">
       <a className="wordmark" href="/" onClick={event => { event.preventDefault(); switchTab('send') }}>
@@ -127,7 +118,7 @@ function App() {
     <main>
       <div className="intro">
         <h1>Move files and text<br className="mobile-break" /> <span>between devices.</span></h1>
-        <p>Share a code, link, or QR. No account needed.</p>
+        <p>Send directly with a code, link, or QR. Keep both devices online.</p>
       </div>
       {!online && <p className="offline" role="status">You’re offline. Transfers will need a connection.</p>}
       <div className="layout">
@@ -137,10 +128,10 @@ function App() {
               <Icon size={17} />{label}
             </button>)}
           </nav>
-          <section hidden={tab !== 'send'}><SendPanel {...{ now, copy, notify, remember, revoke }} active={tab === 'send'} /></section>
-          <section hidden={tab !== 'receive'}><ReceivePanel {...{ now, copy, notify, remember, openRequest }} /></section>
+          <section hidden={tab !== 'send'}><SendPanel {...{ now, copy, notify, remember }} active={tab === 'send'} /></section>
+          <section hidden={tab !== 'receive'}><ReceivePanel {...{ copy, notify, remember, openRequest }} /></section>
           <section hidden={tab !== 'activity'}>
-            <ActivityPanel rows={activity} {...{ now, open, copy, revoke }} clear={() => setActivity([])} />
+            <ActivityPanel rows={activity} clear={() => setActivity([])} />
           </section>
         </div>
         <aside className="sidebar">
@@ -155,7 +146,7 @@ function App() {
           </div>
           <div className="benefits">
             <div><span className="benefit-icon"><UploadCloud size={18} /></span><p><strong>Up to 10 GiB per file</strong><small>Send multiple files in one transfer</small></p></div>
-            <div><span className="benefit-icon"><Clock3 size={18} /></span><p><strong>Automatic expiry</strong><small>Choose 15 minutes, 1 hour, or 24 hours</small></p></div>
+            <div><span className="benefit-icon"><Clock3 size={18} /></span><p><strong>Direct device connection</strong><small>Files and text stay between your devices</small></p></div>
             <div><span className="benefit-icon"><Smartphone size={18} /></span><p><strong>Send from Android’s share sheet</strong><small>Files, photos, links, and selected text</small></p></div>
           </div>
         </aside>
@@ -163,7 +154,7 @@ function App() {
     </main>
 
     <footer>
-      <span><LockKeyhole size={13} /> Anyone with the link or code can open an active transfer.</span>
+      <span><LockKeyhole size={13} /> A code or link connects one receiver to the sender.</span>
       <a href="https://github.com/nicolaslee2000/SendSnippet">Source code <ArrowUpRight size={13} /></a>
     </footer>
     {toast && <div className="toast" role="status"><Check size={16} />{toast}</div>}
@@ -178,13 +169,12 @@ function SendPanel({ active, now, copy, notify, remember, revoke }) {
   const [progress, setProgress] = useState(null)
   const [drag, setDrag] = useState(false)
   const [result, setResult] = useState(null)
+  const [stage, setStage] = useState('idle')
   const [paused, setPaused] = useState(false)
-  const [discarding, setDiscarding] = useState(false)
-  const upload = useRef()
   const job = useRef()
+  const pause = useRef(false)
   const input = useRef()
-  const running = useRef(false)
-  const locked = !!progress || !!job.current
+  const locked = stage === 'starting' || stage === 'waiting' || stage === 'sending'
 
   function addFiles(added) {
     if (locked) return
@@ -217,11 +207,11 @@ function SendPanel({ active, now, copy, notify, remember, revoke }) {
   }, [active, files, locked, result])
 
   useEffect(() => {
-    if (!progress) return
+    if (!locked) return
     const leaving = event => { event.preventDefault(); event.returnValue = '' }
     window.addEventListener('beforeunload', leaving)
     return () => window.removeEventListener('beforeunload', leaving)
-  }, [!!progress])
+  }, [locked])
 
   async function readClipboard() {
     try {
@@ -234,81 +224,42 @@ function SendPanel({ active, now, copy, notify, remember, revoke }) {
 
   async function send(event) {
     event?.preventDefault()
-    if (running.current || discarding) return
+    if (job.current) return
     setError('')
     if (byteLength(text) > limit.text) return setError('Text can be up to 64 KiB.')
     if (!text.trim() && !files.length) return setError('Add text or a file to send.')
-    running.current = true
-    setPaused(false)
-    setProgress({ label: 'Preparing transfer…', percent: 0 })
-    let sdk
+    const controller = new AbortController()
+    job.current = controller
+    setStage('starting')
     try {
-      if (!job.current) job.current = await keyPair()
-      const draft = job.current
-      const manifest = files.map(({ name, size }) => ({ name, size }))
-      const created = await api('create', { ...draft, text, files: manifest, lifetime, codeLength: 4 })
-      let transfer = created.transfer
-      if (!transfer) {
-        if (created.token) {
-          sdk = await uploadClient()
-          await sdk.connect(created.token)
-          const total = files.reduce((sum, file) => sum + file.size, 0)
-          let done = files.reduce((sum, file, i) => sum + (created.missing.includes(String(i)) ? 0 : file.size), 0)
-          for (const index of created.missing) {
-            const file = files[Number(index)]
-            const task = sdk.begin(draft.id, index, file)
-            upload.current = task
-            await new Promise((resolve, reject) => task.on('state_changed', state => {
-              const bytes = done + state.bytesTransferred
-              setProgress({
-                file: file.name, label: sizeLabel(bytes) + ' of ' + sizeLabel(total),
-                percent: total ? Math.floor(bytes / total * 100) : 0,
-              })
-            }, reject, resolve))
-            done += file.size
-            upload.current = null
-          }
-        }
-        setProgress({ label: 'Creating your share link…', percent: 100 })
-        transfer = await api('complete', draft)
-      }
-      const row = { ...transfer, owner: draft.owner }
+      const draft = await keyPair()
+      const transfer = await sendDirect({
+        draft, text, files, lifetime, controller,
+        pairing: room => { setResult(room); setStage('waiting') },
+        paused: () => pause.current,
+        progress: (bytes, total, name) => {
+          setStage('sending')
+          setProgress({ name, label: sizeLabel(bytes) + ' of ' + sizeLabel(total), value: total ? bytes / total : 1 })
+        },
+      })
       remember(transfer, draft.owner)
-      job.current = null
-      setResult(row)
+      setStage('sent')
       setFiles([])
       setText('')
     } catch (err) {
-      if (err.code !== 'storage/canceled') {
-        setError(err.code?.startsWith('storage/') ? 'The upload was interrupted. Retry to keep any files already uploaded.' : err.message)
-      }
+      setError(err.name === 'AbortError' ? 'Transfer stopped.' : err.message)
+      setStage('failed')
     } finally {
-      await sdk?.disconnect().catch(() => {})
-      upload.current = null
-      running.current = false
+      job.current = null
+      pause.current = false
       setPaused(false)
-      setProgress(null)
     }
   }
 
-  async function discard() {
-    if (!job.current || discarding || !window.confirm('Discard this upload?')) return
-    setDiscarding(true)
-    try {
-      await api('revoke', job.current).catch(error => { if (error.status !== 404) throw error })
-      job.current = null
-      setError('')
-      setFiles([])
-      setText('')
-    } catch (err) {
-      setError(err.message)
-    } finally { setDiscarding(false) }
-  }
-  function pause() {
-    if (paused ? upload.current?.resume() : upload.current?.pause()) setPaused(value => !value)
-  }
-
-  if (result) return <SharePanel item={result} {...{ now, copy, revoke, notify }} close={() => setResult(null)} />
+  if (result) return <SharePanel item={result} {...{ now, copy, notify, stage, error, progress, paused }}
+    stop={() => job.current?.abort()}
+    togglePause={() => { pause.current = !pause.current; setPaused(pause.current) }}
+    close={() => { setResult(null); setStage('idle'); setError(''); setProgress(null) }} />
 
   return <form className="panel" onSubmit={send}>
     <SectionTitle title="Send a transfer">Add files, paste text, or send both together.</SectionTitle>
@@ -337,10 +288,6 @@ function SendPanel({ active, now, copy, notify, remember, revoke }) {
       }} />
     {byteLength(text) > limit.text && <Notice>Text can be up to 64 KiB.</Notice>}
     <Notice>{error}</Notice>
-    {progress && <div className="progress" aria-live="polite">
-      <div><strong>{paused ? 'Paused' : progress.file || 'Sending your transfer'}</strong><span>{progress.label}</span></div>
-      <progress value={progress.percent} max="100" aria-label="Upload progress" />
-    </div>}
     <div className="form-actions">
       <label className="expiry">
         <Clock3 size={17} /><span>Expires in</span>
@@ -350,25 +297,19 @@ function SendPanel({ active, now, copy, notify, remember, revoke }) {
         <ChevronDown size={13} />
       </label>
       <div className="action-group">
-        {job.current && !progress && <Button disabled={discarding} onClick={discard}>Discard</Button>}
-        {progress?.file && <>
-          <Button onClick={() => upload.current?.cancel()}>Stop upload</Button>
-          <Button icon={paused ? Play : Pause} onClick={pause}>{paused ? 'Resume' : 'Pause'}</Button>
-        </>}
-        {!progress && <Button icon={Send} kind="primary" type="submit" disabled={discarding || (!files.length && !text.trim())}>
-          {job.current ? 'Retry upload' : 'Create transfer'}
-        </Button>}
+        {locked && <Button onClick={() => job.current?.abort()}>Cancel</Button>}
+        <Button icon={Send} kind="primary" type="submit" disabled={locked || (!files.length && !text.trim())}>
+          {locked ? 'Preparing…' : 'Create transfer'}
+        </Button>
       </div>
     </div>
   </form>
 }
 
-function SharePanel({ item, now, copy, notify, revoke, close }) {
+function SharePanel({ item, now, copy, notify, stage, error, progress, paused, stop, togglePause, close }) {
   const [qr, setQr] = useState('')
-  const [error, setError] = useState('')
-  const [revoking, setRevoking] = useState(false)
   const link = transferLink(item.id)
-  const expired = item.expiresAt <= now
+  const pairing = stage === 'waiting'
   const codeExpiresAt = item.codeExpiresAt ?? item.expiresAt
   const codeExpired = codeExpiresAt <= now
   useEffect(() => {
@@ -382,27 +323,20 @@ function SharePanel({ item, now, copy, notify, revoke, close }) {
     try { await navigator.share({ title: 'SendSnippet', url: link }) }
     catch (err) { if (err.name !== 'AbortError') notify('Sharing is unavailable. Use Copy link instead.') }
   }
-  async function remove() {
-    if (!window.confirm('Revoke access to this transfer?')) return
-    setRevoking(true)
-    try {
-      await revoke(item)
-      close()
-    } catch (err) { setError(err.message) }
-    finally { setRevoking(false) }
-  }
 
+  const title = { waiting: 'Waiting for receiver', sending: 'Sending directly', sent: 'Transfer sent',
+    failed: 'Transfer ended' }[stage] || 'Preparing transfer'
   return <div className="panel">
-    <SectionTitle title={expired ? 'Transfer expired' : 'Your transfer is ready'}>
-      {transferLabel(item)} · {timeLabel(item.expiresAt, now)}
+    <SectionTitle title={title}>
+      {pairing ? 'Share this code or link and keep this tab open.' : transferLabel(item)}
     </SectionTitle>
-    {!expired && <>
+    {pairing && <>
       <div className="share-card">
         <div>
           <span className="field-label">{codeExpired ? 'Receive code expired' : 'Receive code'}</span>
           {codeExpired ? <p className="code-time">Use the link or QR to receive.</p> : <>
             <div className="share-code">{formatCode(item.code)}</div>
-            {item.code.length === 4 && <p className="code-time">{timeLabel(codeExpiresAt, now)}</p>}
+            <p className="code-time">{timeLabel(codeExpiresAt, now)}</p>
             <Button icon={Copy} onClick={() => copy(formatCode(item.code), 'Code copied')}>Copy code</Button>
           </>}
         </div>
@@ -414,89 +348,83 @@ function SharePanel({ item, now, copy, notify, revoke, close }) {
         {!!navigator.share && <IconButton icon={Share2} label="Share transfer" onClick={share} />}
       </div>
     </>}
+    {stage === 'sending' && progress && <TransferProgress {...progress} paused={paused} />}
     <Notice>{error}</Notice>
     <div className="form-actions">
-      <Button onClick={remove} disabled={revoking}>Revoke access</Button>
-      <Button kind="primary" icon={Plus} onClick={close}>New transfer</Button>
+      {pairing || stage === 'sending' ? <>
+        <Button onClick={stop}>Stop transfer</Button>
+        {stage === 'sending' && item.files.length > 0 &&
+          <Button icon={paused ? Play : Pause} onClick={togglePause}>{paused ? 'Resume' : 'Pause'}</Button>}
+      </> : <Button kind="primary" icon={Plus} onClick={close}>{stage === 'failed' ? 'Back to Send' : 'New transfer'}</Button>}
     </div>
   </div>
 }
 
-function ReceivePanel({ now, copy, notify, remember, openRequest }) {
+function TransferProgress({ name, label, value, paused }) {
+  return <div className="progress">
+    <div><strong>{paused ? 'Paused' : name}</strong><span>{label}</span></div>
+    <progress aria-label="Transfer progress" value={value} max={1} />
+  </div>
+}
+
+function ReceivePanel({ copy, notify, remember, openRequest }) {
   const [value, setValue] = useState('')
   const [linkEntry, setLinkEntry] = useState(null)
   const [error, setError] = useState('')
   const [item, setItem] = useState(null)
   const [busy, setBusy] = useState(false)
   const [scanning, setScanning] = useState(false)
-  const [downloads, setDownloads] = useState([])
+  const [saved, setSaved] = useState({})
+  const [progress, setProgress] = useState(null)
+  const localUrls = useRef([])
   const request = useRef()
 
   async function receive(input, autoDownload = false) {
     request.current?.abort()
-    const signal = new AbortController()
-    request.current = signal
+    const controller = new AbortController()
+    request.current = controller
     if (!autoDownload) setValue('')
     setError('')
     setItem(null)
+    setProgress(null)
+    setSaved({})
     setBusy(true)
     try {
       const args = typeof input === 'string' ? credential(input) : input
-      const result = await api('receive', args, signal.signal)
-      if (signal.signal.aborted) return
-      setItem(result)
+      const result = await receiveDirect({
+        args, controller,
+        manifestReady: transfer => setItem(transfer),
+        fileSaved: (file, url) => {
+          localUrls.current.push(url)
+          setSaved(previous => ({ ...previous, [file.id]: url }))
+          if (autoDownload) saveFile(url, file.name)
+        },
+        progress: (bytes, total, name) => setProgress({
+          name, label: sizeLabel(bytes) + ' of ' + sizeLabel(total), value: total ? bytes / total : 1,
+        }),
+      })
       remember(result)
-      window.history.replaceState(null, '', '/receive#' + result.id)
-      if (autoDownload && result.files.length) startDownloads(result)
+      window.history.replaceState(null, '', '/receive')
+      notify(autoDownload && result.files.length ? 'Files received. Check Downloads.' : 'Transfer received')
     } catch (err) {
-      if (!signal.signal.aborted) {
-        if (autoDownload) setValue('')
-        setError(err.message)
-      }
+      if (request.current !== controller) return
+      if (autoDownload) setValue('')
+      setError(err.name === 'AbortError' ? 'Transfer stopped.' : err.message)
     } finally {
-      if (!signal.signal.aborted) setBusy(false)
+      if (request.current === controller) setBusy(false)
     }
   }
   useEffect(() => {
     if (openRequest) receive(openRequest)
     return () => request.current?.abort()
   }, [openRequest])
+  useEffect(() => () => localUrls.current.forEach(url => URL.revokeObjectURL(url)), [])
 
-  async function requestDownload(id, file) {
-    const { url } = await api('ticket', { id, file: file.id })
+  function saveFile(url, name) {
     const link = document.createElement('a')
     link.href = url
-    link.download = file.name
+    link.download = name
     link.click()
-  }
-
-  async function startDownloads(transfer) {
-    const keys = new Set(transfer.files.map(file => transfer.id + '/' + file.id))
-    setDownloads(list => [...list, ...keys])
-    let started = 0
-    for (const file of transfer.files) {
-      try {
-        await requestDownload(transfer.id, file)
-        started++
-      } catch {
-        // A failed ticket should not prevent the other files from downloading.
-      }
-    }
-    setDownloads(list => list.filter(key => !keys.has(key)))
-    notify(started === transfer.files.length
-      ? 'Downloads requested'
-      : 'Some files couldn’t start. Use the file’s download button to retry.')
-  }
-
-  async function download(file) {
-    const key = item.id + '/' + file.id
-    setDownloads(list => [...list, key])
-    setError('')
-    try {
-      await requestDownload(item.id, file)
-      notify('Download requested')
-    } catch (err) { setError(err.message) }
-    finally { setDownloads(list => list.filter(value => value !== key)) }
   }
 
   function saveText() {
@@ -521,10 +449,11 @@ function ReceivePanel({ now, copy, notify, remember, openRequest }) {
           setValue(digits)
           if (digits.length === 4) receive(digits, true)
         }} />
-      {busy && <p className="receive-status" role="status"><LoaderCircle size={15} /> Looking up transfer…</p>}
+      {busy && <p className="receive-status" role="status"><LoaderCircle size={15} /> {item ? 'Receiving directly…' : 'Connecting to the sender…'}</p>}
       <div className="action-group">
-        <Button icon={Link2} onClick={() => setLinkEntry(linkEntry === null ? '' : null)}>Open link</Button>
-        <Button icon={QrCode} aria-label="Scan QR code" onClick={() => setScanning(true)}>Scan QR</Button>
+        <Button icon={Link2} disabled={busy} onClick={() => setLinkEntry(linkEntry === null ? '' : null)}>Open link</Button>
+        <Button icon={QrCode} disabled={busy} aria-label="Scan QR code" onClick={() => setScanning(true)}>Scan QR</Button>
+        {busy && <Button onClick={() => request.current?.abort()}>Stop transfer</Button>}
       </div>
       {linkEntry !== null && <form className="link-entry" onSubmit={event => {
         event.preventDefault()
@@ -537,11 +466,9 @@ function ReceivePanel({ now, copy, notify, remember, openRequest }) {
       </form>}
     </div>
     <Notice>{error}</Notice>
+    {busy && progress && <TransferProgress {...progress} />}
     {item && <div className="received">
-      <div className="receive-summary">
-        <div><strong>{transferLabel(item)}</strong><span>{timeLabel(item.expiresAt, now)}</span></div>
-        {item.expiresAt > now && <IconButton icon={Link2} label="Copy transfer link" onClick={() => copy(transferLink(item.id), 'Link copied')} />}
-      </div>
+      <div className="receive-summary"><strong>{transferLabel(item)}</strong></div>
       {item.text && <>
         <pre>{item.text}</pre>
         <div className="action-group">
@@ -553,7 +480,7 @@ function ReceivePanel({ now, copy, notify, remember, openRequest }) {
         <span className="file-icon"><File size={16} /></span>
         <div><strong>{file.name}</strong><small>{sizeLabel(file.size)}</small></div>
         <IconButton icon={ArrowDownToLine} label={'Download ' + file.name}
-          disabled={item.expiresAt <= now || downloads.includes(item.id + '/' + file.id)} onClick={() => download(file)} />
+          disabled={!saved[file.id]} onClick={() => saveFile(saved[file.id], file.name)} />
       </li>)}</ul>}
     </div>}
     {scanning && <Scanner close={() => setScanning(false)} select={input => {
@@ -619,33 +546,17 @@ function Scanner({ close, select }) {
   </dialog>
 }
 
-function ActivityPanel({ rows, now, open, copy, revoke, clear }) {
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState('')
-  async function remove(row) {
-    if (!window.confirm('Revoke access to this transfer?')) return
-    setBusy(row.id)
-    setError('')
-    try { await revoke(row) }
-    catch (err) { setError(err.message) }
-    finally { setBusy('') }
-  }
+function ActivityPanel({ rows, clear }) {
   return <div className="panel">
     <SectionTitle title="Recent transfers">Activity is saved on this device.</SectionTitle>
     {!rows.length ? <div className="empty"><History size={27} /><p>Transfers you send or receive will appear here.</p></div> :
       <>
         <ul className="file-list activity-list">{rows.map(row => <li key={row.id}>
           <span className="file-icon">{row.direction === 'Sent' ? <Send size={16} /> : <ArrowDownToLine size={16} />}</span>
-          <div><strong>{row.label}</strong><small>{row.direction} · {timeLabel(row.expiresAt, now)}</small></div>
-          {row.expiresAt > now && <>
-            <IconButton icon={Copy} label="Copy link" onClick={() => copy(transferLink(row.id), 'Link copied')} />
-            <IconButton icon={ArrowRight} label="Open transfer" onClick={() => open(row.id)} />
-            {row.owner && <IconButton icon={X} label="Revoke transfer" disabled={busy === row.id} onClick={() => remove(row)} />}
-          </>}
+          <div><strong>{row.label}</strong><small>{row.direction}</small></div>
         </li>)}</ul>
         <Button onClick={() => { if (window.confirm('Clear local transfer activity?')) clear() }}>Clear activity</Button>
       </>}
-    <Notice>{error}</Notice>
   </div>
 }
 

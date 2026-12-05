@@ -3,7 +3,6 @@ package com.sendsnippet.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.DownloadManager;
 import android.app.StatusBarManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -21,7 +20,6 @@ import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -83,10 +81,10 @@ public final class MainActivity extends ComponentActivity {
     private Button pauseButton;
     private EditText codeInput;
     private JSONObject received, ready;
-    private int tab, lifetime = 1, lookupVersion;
+    private int tab, lifetime = 1;
     private boolean loading, adding, busy, dark;
     private String note = "", codeEntry = "", message = "", textToSave = "";
-    private String queueingTransfer = "";
+    private JSONObject seenIncoming, pendingReceive;
     private int paper, page, ink, tint, muted, edge, accent, accentInk;
     private TransferService.State lastState;
 
@@ -120,15 +118,26 @@ public final class MainActivity extends ComponentActivity {
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             TransferService.State state = TransferService.status;
-            if (state != lastState) {
-                boolean changedMode = lastState == null || state.running != lastState.running;
-                lastState = state;
-                if (changedMode && tab == 0) render();
-                else updateProgress();
+            JSONObject item = TransferService.incoming;
+            boolean changedItem = seenIncoming != item;
+            if (changedItem) {
+                seenIncoming = item;
+                received = item;
             }
-            JSONObject timed = tab == 0 ? ready : tab == 1 ? received : null;
-            if (expiryLine != null && timed != null) {
-                String text = TransferData.expires(timed.optLong("expiresAt"));
+            if (changedItem || state != lastState) {
+                boolean stageChanged = lastState == null || !state.stage.equals(lastState.stage)
+                        || state.receiving != lastState.receiving;
+                lastState = state;
+                if (state.receiving) {
+                    loading = state.running;
+                    if (stageChanged && "failed".equals(state.stage)) codeEntry = "";
+                }
+                if ((tab == 0 && stageChanged) || (tab == 1 && (changedItem || state.receiving && stageChanged))) {
+                    render();
+                } else updateProgress();
+            }
+            if (expiryLine != null && ready != null) {
+                String text = TransferData.expires(ready.optLong("expiresAt"));
                 if ("Expired".equals(text) && !"Expired".contentEquals(expiryLine.getText())) render();
                 else if (!text.contentEquals(expiryLine.getText())) expiryLine.setText(text);
             }
@@ -316,12 +325,18 @@ public final class MainActivity extends ComponentActivity {
 
     private void renderSend() {
         ready = savedReady();
-        if (ready != null) {
+        TransferService.State state = TransferService.status;
+        if (ready != null && state.running && !state.receiving && "waiting".equals(state.stage)) {
             renderShare();
             return;
         }
-        if (hasDraft() || TransferService.status.running) {
-            title("Sending a transfer", "You can switch apps while files upload.");
+        if (ready != null && ready.optBoolean("sent")) {
+            title("Transfer sent", TransferData.label(ready));
+            add(body, button("New transfer", true, v -> { clearReady(); render(); }), 4);
+            return;
+        }
+        if (hasDraft() || state.running && !state.receiving) {
+            title("Sending directly", "Keep both devices online.");
             statusLine = text("", 14, ink, true);
             progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
             progress.setMax(100);
@@ -331,12 +346,12 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout actions = row();
             pauseButton = button("Pause", false, v -> transferAction(TransferService.PAUSE));
             rowButton(actions, pauseButton);
-            rowButton(actions, button("Stop upload", false, v -> transferAction(TransferService.STOP)));
+            rowButton(actions, button("Stop transfer", false, v -> transferAction(TransferService.STOP)));
             add(body, actions, 11);
             if (!TransferService.status.running) {
                 LinearLayout retry = row();
                 rowButton(retry, button("Discard draft", false, v -> discard()));
-                rowButton(retry, button("Resume upload", true, v -> launchUpload()));
+                rowButton(retry, button("Try again", true, v -> launchUpload()));
                 add(body, retry, 4);
                 actions.setVisibility(View.GONE);
             }
@@ -397,14 +412,14 @@ public final class MainActivity extends ComponentActivity {
         expires.addView(spinner, new LinearLayout.LayoutParams(-2, dp(48)));
         add(body, expires, 5);
         Button send = button("Create transfer", true, v -> submit());
-        send.setEnabled(!adding);
+        send.setEnabled(!adding && !TransferService.status.running);
         add(body, send, 6);
     }
 
     private void renderShare() {
         long expires = ready.optLong("expiresAt");
         boolean active = expires > System.currentTimeMillis();
-        title(active ? "Your transfer is ready" : "Transfer expired", TransferData.label(ready));
+        title(active ? "Waiting for receiver" : "Transfer expired", "Share a code or link and keep this device online.");
         expiryLine = text(TransferData.expires(expires), 14, muted, false);
         add(body, expiryLine, 0);
         String id = ready.optString("id");
@@ -443,16 +458,7 @@ public final class MainActivity extends ComponentActivity {
             add(body, copy, 8);
             add(body, button("Share transfer", true, v -> share(link)), 7);
         }
-        LinearLayout actions = row();
-        JSONObject owner = historyItem(id);
-        if (owner != null && owner.has("owner")) {
-            rowButton(actions, button("Revoke access", false, v -> revoke(owner)));
-        }
-        rowButton(actions, button("New transfer", false, v -> {
-            clearReady();
-            render();
-        }));
-        add(body, actions, 9);
+        add(body, button("Stop transfer", false, v -> transferAction(TransferService.STOP)), 9);
     }
 
     private void renderReceive() {
@@ -478,26 +484,34 @@ public final class MainActivity extends ComponentActivity {
             });
         });
         add(body, digits, 0);
-        if (loading) {
-            TextView progressText = text("Looking up transfer…", 13, muted, false);
-            progressText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-            add(body, progressText, 6);
+        TransferService.State state = TransferService.status;
+        if (loading || state.receiving && !state.text.isEmpty()) {
+            statusLine = text(state.receiving ? state.text : "Connecting to sender…", 13, muted, false);
+            add(body, statusLine, 6);
+            if (loading) {
+                progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                progress.setMax(100);
+                progress.setProgressTintList(ColorStateList.valueOf(accent));
+                add(body, progress, 3);
+                updateProgress();
+            }
         }
         LinearLayout methods = row();
-        rowButton(methods, button("Paste link", false, v -> {
-            String clip = clipboard();
-            if (clip != null) lookup(clip);
-        }));
-        rowButton(methods, button("Scan QR", false, v ->
-                scanner.launch(new ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                        .setPrompt("Scan a SendSnippet QR").setBeepEnabled(false).setOrientationLocked(false))));
+        if (loading) {
+            rowButton(methods, button("Stop transfer", false, v -> transferAction(TransferService.STOP)));
+        } else {
+            rowButton(methods, button("Paste link", false, v -> {
+                String clip = clipboard();
+                if (clip != null) lookup(clip);
+            }));
+            rowButton(methods, button("Scan QR", false, v ->
+                    scanner.launch(new ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                            .setPrompt("Scan a SendSnippet QR").setBeepEnabled(false).setOrientationLocked(false))));
+        }
         add(body, methods, 8);
         if (received == null) return;
 
         add(body, text(TransferData.label(received), 18, ink, true), 17);
-        long expiry = received.optLong("expiresAt");
-        expiryLine = text(TransferData.expires(expiry), 13, muted, false);
-        add(body, expiryLine, 2);
         String snippet = received.optString("text");
         if (!snippet.isEmpty()) {
             TextView preview = text(snippet, 14, ink, false);
@@ -518,12 +532,13 @@ public final class MainActivity extends ComponentActivity {
         }
         JSONArray manifest = received.optJSONArray("files");
         if (manifest == null) return;
-        String id = received.optString("id");
         for (int i = 0; i < manifest.length(); i++) {
             JSONObject file = manifest.optJSONObject(i);
             if (file == null) continue;
-            item(body, file.optString("name"), TransferData.size(file.optLong("size")), "Download",
-                    () -> download(id, file), expiry > System.currentTimeMillis() && !id.equals(queueingTransfer));
+            String name = file.optString("name");
+            String uri = file.optString("uri");
+            item(body, name, TransferData.size(file.optLong("size")),
+                    uri.isEmpty() ? "" : "Open", () -> openDownloaded(uri, name), !uri.isEmpty());
         }
     }
 
@@ -536,36 +551,13 @@ public final class MainActivity extends ComponentActivity {
         }
         for (int i = 0; i < rows.length(); i++) {
             JSONObject item = rows.optJSONObject(i);
-            if (item == null) continue;
-            long expires = item.optLong("expiresAt");
-            item(body, item.optString("label"),
-                    item.optString("direction") + " · " + TransferData.expires(expires),
-                    "Options", () -> activityOptions(item), expires > System.currentTimeMillis() || item.has("owner"));
+            if (item != null) item(body, item.optString("label"), item.optString("direction"), "", () -> {}, false);
         }
         add(body, button("Clear activity", false, v -> new AlertDialog.Builder(this).setTitle("Clear local activity?")
-                .setMessage("This removes the history and saved sender controls from this phone.")
                 .setNegativeButton("Cancel", null).setPositiveButton("Clear", (dialog, which) -> {
                     TransferData.prefs(this).edit().remove("history").apply();
                     render();
                 }).show()), 12);
-    }
-
-    private void activityOptions(JSONObject item) {
-        boolean active = item.optLong("expiresAt") > System.currentTimeMillis();
-        String link = TransferData.link(item.optString("id"));
-        ArrayList<String> labels = new ArrayList<>();
-        ArrayList<Runnable> actions = new ArrayList<>();
-        if (active) {
-            labels.add("Open transfer"); actions.add(() -> lookup(link));
-            labels.add("Copy link"); actions.add(() -> copy("Transfer link", link));
-            if (item.has("code") && TransferData.codeExpiry(item) > System.currentTimeMillis()) {
-                labels.add("Copy code");
-                actions.add(() -> copy("Receive code", TransferData.formatCode(item.optString("code"))));
-            }
-        }
-        if (item.has("owner")) { labels.add("Revoke access"); actions.add(() -> revoke(item)); }
-        new AlertDialog.Builder(this).setTitle(item.optString("label"))
-                .setItems(labels.toArray(new String[0]), (dialog, position) -> actions.get(position).run()).show();
     }
 
     private void submit() {
@@ -611,12 +603,18 @@ public final class MainActivity extends ComponentActivity {
             message = "";
             startForegroundService(service);
             render();
-        } catch (Exception err) { showError("Couldn’t start the upload. Open SendSnippet and retry."); }
+        } catch (Exception err) { showError("Couldn’t start the direct transfer. Open SendSnippet and retry."); }
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == 41) launchUpload();
+        if (request == 42 && pendingReceive != null) {
+            JSONObject credential = pendingReceive;
+            pendingReceive = null;
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startReceiver(credential);
+            else { loading = false; showError("Allow file access to save received files to Downloads."); }
+        }
     }
 
     private void transferAction(String action) {
@@ -626,7 +624,8 @@ public final class MainActivity extends ComponentActivity {
     private void updateProgress() {
         if (statusLine == null || progress == null) return;
         TransferService.State state = TransferService.status;
-        statusLine.setText(state.text.isEmpty() ? "This draft is ready to resume." : state.text);
+        String label = state.text.isEmpty() ? "This draft is ready to send." : state.text;
+        if (!label.contentEquals(statusLine.getText())) statusLine.setText(label);
         progress.setIndeterminate(state.running && state.percent == 0);
         if (!progress.isIndeterminate()) progress.setProgress(state.percent);
         if (pauseButton != null) pauseButton.setText(state.paused ? "Resume" : "Pause");
@@ -636,12 +635,10 @@ public final class MainActivity extends ComponentActivity {
         if (busy || TransferService.status.running) return;
         JSONObject draft = parse(TransferData.prefs(this).getString("draft", null));
         if (draft == null) return;
-        new AlertDialog.Builder(this).setTitle("Discard this upload?").setNegativeButton("Keep", null)
+        new AlertDialog.Builder(this).setTitle("Discard this draft?").setNegativeButton("Keep", null)
                 .setPositiveButton("Discard", (dialog, which) -> {
                     busy = true;
                     work(() -> {
-                        try { TransferApi.request("revoke", ownerArgs(draft)); }
-                        catch (TransferApi.Failure error) { if (error.status != 404) throw error; }
                         for (TransferData.FileItem file : TransferData.files(draft.getJSONArray("localFiles"))) release(file.uri);
                         TransferData.prefs(this).edit().remove("draft").remove("session." + draft.optString("id")).apply();
                         return true;
@@ -657,107 +654,48 @@ public final class MainActivity extends ComponentActivity {
 
     private void lookup(String input, boolean autoDownload) {
         tab = 1;
+        if (TransferService.status.running) {
+            showError("Finish or stop the current transfer first.");
+            return;
+        }
         codeEntry = autoDownload ? input : "";
         received = null;
         message = "";
-        int version = ++lookupVersion;
         JSONObject credential;
         try { credential = TransferData.credential(input); }
         catch (IllegalArgumentException error) { loading = false; showError(error.getMessage()); return; }
+        if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingReceive = credential;
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 42);
+            return;
+        }
+        startReceiver(credential);
+    }
+
+    private void startReceiver(JSONObject credential) {
         loading = true;
         root.requestFocus();
         ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
                 .hideSoftInputFromWindow(root.getWindowToken(), 0);
-        render();
-        work(() -> TransferApi.request("receive", credential), result -> {
-            if (lookupVersion != version) return;
-            loading = false;
-            received = result;
-            TransferData.remember(this, result, null);
-            if (autoDownload) downloadFiles(result);
+        try {
+            startForegroundService(new Intent(this, TransferService.class).setAction(TransferService.RECEIVE)
+                    .putExtra(TransferService.CREDENTIAL, credential.toString()));
             render();
-        }, error -> {
-            if (lookupVersion != version) return;
+        } catch (Exception error) {
             loading = false;
-            if (autoDownload) codeEntry = "";
-            showError(error);
-        });
-    }
-
-    private void downloadFiles(JSONObject transfer) {
-        JSONArray manifest = transfer.optJSONArray("files");
-        if (manifest == null || manifest.length() == 0) return;
-        String id = transfer.optString("id");
-        queueingTransfer = id;
-        work(() -> {
-            int started = 0;
-            for (int i = 0; i < manifest.length(); i++) {
-                try {
-                    queueDownload(id, manifest.getJSONObject(i));
-                    started++;
-                } catch (Exception error) {
-                    // Continue starting the remaining files if one request fails.
-                }
-            }
-            return started;
-        }, started -> {
-            if (id.equals(queueingTransfer)) queueingTransfer = "";
-            if (started == manifest.length()) {
-                toast("Downloading to Downloads");
-            } else {
-                toast("Some files couldn’t start. Tap Download to try again.");
-            }
-            if (tab == 1 && received == transfer) render();
-        }, error -> {
-            if (id.equals(queueingTransfer)) queueingTransfer = "";
-            showError(error);
-        });
-    }
-
-    private void download(String id, JSONObject file) {
-        work(() -> queueDownload(id, file), ignored -> toast("Downloading to Downloads"), this::showError);
-    }
-
-    private long queueDownload(String id, JSONObject file) throws Exception {
-        String name = file.optString("name");
-        JSONObject ticket = TransferApi.request("ticket", TransferData.json("id", id, "file", file.optString("id")));
-        String url = ticket.getString("url");
-        if (BuildConfig.LOCAL_EMULATOR && url.startsWith("/api/local-file/")) url = BuildConfig.BASE_URL + url;
-        Uri destination = Uri.parse(url);
-        if (!"https".equals(destination.getScheme()) && !BuildConfig.LOCAL_EMULATOR) {
-            throw new IllegalArgumentException("Couldn’t verify the download URL.");
+            showError("Could not start receiving. Open SendSnippet and try again.");
         }
-        DownloadManager.Request request = new DownloadManager.Request(destination)
-                .setTitle(name).setDescription("SendSnippet transfer")
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, downloadName(name))
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-        return getSystemService(DownloadManager.class).enqueue(request);
     }
 
-    private synchronized String downloadName(String name) {
-        String safe = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
-        String key = "download." + TransferData.idFor(safe);
-        int prior = TransferData.prefs(this).getInt(key, 0);
-        TransferData.prefs(this).edit().putInt(key, prior + 1).apply();
-        if (prior == 0) return safe;
-        int dot = safe.lastIndexOf('.');
-        return dot > 0 ? safe.substring(0, dot) + " (" + prior + ")" + safe.substring(dot) : safe + " (" + prior + ")";
-    }
-
-    private void revoke(JSONObject item) {
-        new AlertDialog.Builder(this).setTitle("Revoke access to this transfer?")
-                .setNegativeButton("Keep", null).setPositiveButton("Revoke", (dialog, which) ->
-                    work(() -> {
-                        try { return TransferApi.request("revoke", ownerArgs(item)); }
-                        catch (TransferApi.Failure error) { if (error.status != 404) throw error; return null; }
-                    }, result -> {
-                        String id = item.optString("id");
-                        TransferData.forget(this, id);
-                        if (ready != null && id.equals(ready.optString("id"))) clearReady();
-                        if (received != null && id.equals(received.optString("id"))) received = null;
-                        toast("Transfer revoked");
-                        render();
-                    }, this::showError)).show();
+    private void openDownloaded(String value, String name) {
+        Uri uri = Uri.parse(value);
+        String extension = android.webkit.MimeTypeMap.getFileExtensionFromUrl(Uri.encode(name));
+        String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+        Intent open = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime == null ? "*/*" : mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(open); }
+        catch (android.content.ActivityNotFoundException error) { toast("Open the file from Downloads."); }
     }
 
     private void pickUris(Intent data, boolean persist) {
@@ -847,9 +785,11 @@ public final class MainActivity extends ComponentActivity {
         add(details, text(name, 14, ink, true), 0);
         add(details, text(description, 12, muted, false), 3);
         line.addView(details, new LinearLayout.LayoutParams(0, -2, 1));
-        Button click = button(action, false, v -> run.run());
-        click.setEnabled(enabled);
-        line.addView(click);
+        if (!action.isEmpty()) {
+            Button click = button(action, false, v -> run.run());
+            click.setEnabled(enabled);
+            line.addView(click);
+        }
         add(target, line, 8);
     }
 
@@ -1019,19 +959,6 @@ public final class MainActivity extends ComponentActivity {
     private void release(Uri uri) {
         try { getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
         catch (SecurityException ignored) {}
-    }
-
-    private static JSONObject ownerArgs(JSONObject data) {
-        return TransferData.json("id", data.optString("id"), "owner", data.optString("owner"));
-    }
-
-    private JSONObject historyItem(String id) {
-        JSONArray rows = TransferData.history(this);
-        for (int i = 0; i < rows.length(); i++) {
-            JSONObject item = rows.optJSONObject(i);
-            if (item != null && id.equals(item.optString("id"))) return item;
-        }
-        return null;
     }
 
     private static JSONObject parse(String json) {

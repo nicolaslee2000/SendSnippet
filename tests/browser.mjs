@@ -1,86 +1,106 @@
 import { chromium } from 'playwright'
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir, readFile, mkdtemp, open, rm } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 
 const origin = process.env.SNIPPET_TEST_URL || 'http://localhost:5173'
 const shots = process.env.SNIPPET_SCREENSHOTS
+const large = Number(process.env.SNIPPET_BENCH_MIB || 0)
+const temporary = large ? await mkdtemp(join(tmpdir(), 'sendsnippet-direct-qa-')) : null
 const browser = await chromium.launch({ channel: 'chrome' })
+
+async function checksum(path) {
+  const digest = createHash('sha256')
+  for await (const chunk of createReadStream(path)) digest.update(chunk)
+  return digest.digest('hex')
+}
+
 try {
   const sender = await browser.newContext({ viewport: { width: 1440, height: 1000 }, colorScheme: 'light' })
   const receiver = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-  const page = await sender.newPage()
-  const pageErrors = []
-  page.on('pageerror', error => pageErrors.push(error.message))
-  await page.goto(origin)
-  await page.getByRole('heading', { name: 'Send a transfer' }).waitFor()
+  const a = await sender.newPage()
+  const b = await receiver.newPage()
+  const errors = []
+  const bodies = []
+  for (const page of [a, b]) {
+    page.on('pageerror', error => errors.push(error.message))
+    page.on('request', request => {
+      if (request.method() === 'POST') bodies.push(request.postData())
+    })
+  }
+  await a.goto(origin)
+  await a.getByRole('heading', { name: 'Send a transfer' }).waitFor()
   if (shots) {
     await mkdir(shots, { recursive: true })
-    await page.screenshot({ path: join(shots, 'web-desktop.png'), fullPage: true })
+    await a.screenshot({ path: join(shots, 'web-desktop.png'), fullPage: true })
   }
 
-  await page.locator('#snippet').fill('Text-only transfer test')
-  await page.getByRole('button', { name: 'Create transfer' }).click()
-  await page.getByRole('heading', { name: 'Your transfer is ready' }).waitFor({ timeout: 15_000 })
-  assert.match(await page.locator('.share-code').textContent(), /^\d{4}$/)
-  page.once('dialog', dialog => dialog.accept())
-  await page.getByRole('button', { name: 'Revoke access' }).click()
-  await page.getByRole('heading', { name: 'Send a transfer' }).waitFor()
+  await a.locator('#snippet').fill('Direct text transfer π')
+  await a.getByRole('button', { name: 'Create transfer' }).click()
+  await a.getByRole('heading', { name: 'Waiting for receiver' }).waitFor({ timeout: 20_000 })
+  await a.getByAltText('QR code for this transfer').waitFor()
+  await b.goto(await a.getByRole('textbox', { name: 'Transfer link' }).inputValue())
+  await b.getByText('Direct text transfer π', { exact: true }).waitFor({ timeout: 55_000 })
+  await a.getByRole('heading', { name: 'Transfer sent' }).waitFor({ timeout: 20_000 })
+  await a.getByRole('button', { name: 'New transfer' }).click()
 
-  const original = Buffer.from('A tiny attachment\n')
-  await page.locator('input[type=file]').setInputFiles([
-    { name: 'send-snippet.txt', mimeType: 'text/plain', buffer: original },
-    { name: 'empty.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) },
+  const original = Buffer.from('A tiny direct attachment\n')
+  const filename = large ? 'direct-large.bin' : 'direct-test.txt'
+  let fixture
+  if (large) {
+    fixture = join(temporary, filename)
+    const file = await open(fixture, 'w')
+    await file.truncate(large * 1024 ** 2)
+    await file.write(Buffer.from('Direct transfer benchmark'), 0, 25, 0)
+    await file.close()
+  }
+  await a.locator('input[type=file]').setInputFiles(fixture || [
+    { name: filename, mimeType: 'text/plain', buffer: original },
+    { name: 'direct-empty.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) },
   ])
-  await page.locator('#snippet').fill('Browser transfer ☕')
-  await page.getByRole('button', { name: 'Create transfer' }).click()
-  await page.getByRole('heading', { name: 'Your transfer is ready' }).waitFor({ timeout: 90_000 })
-  await page.getByAltText('QR code for this transfer').waitFor()
-  const link = await page.getByRole('textbox', { name: 'Transfer link' }).inputValue()
-  const code = await page.locator('.share-code').textContent()
+  await a.locator('#snippet').fill('Direct file transfer ☕')
+  await a.getByRole('button', { name: 'Create transfer' }).click()
+  await a.getByRole('heading', { name: 'Waiting for receiver' }).waitFor({ timeout: 20_000 })
+  const code = await a.locator('.share-code').textContent()
   assert.match(code, /^\d{4}$/)
 
-  const phone = await receiver.newPage()
-  await phone.goto(link)
-  await phone.getByText('Browser transfer ☕', { exact: true }).waitFor()
-  if (shots) await phone.screenshot({ path: join(shots, 'web-mobile.png'), fullPage: true })
-  const downloaded = phone.waitForEvent('download')
-  await phone.getByRole('button', { name: 'Download send-snippet.txt' }).click()
-  assert.deepEqual(await readFile(await (await downloaded).path()), original)
-  const numericReceiver = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-  const codePage = await numericReceiver.newPage()
-  await codePage.goto(new URL('/receive', origin).href)
-  const codeInput = codePage.getByRole('textbox', { name: '4-digit code' })
-  assert.equal(await codeInput.getAttribute('inputmode'), 'numeric')
-  await codeInput.fill('ABCD')
-  assert.equal(await codeInput.inputValue(), '')
-  let lookups = 0
-  codePage.on('request', request => {
-    if (new URL(request.url()).pathname === '/api/receive') lookups++
+  await b.goto(new URL('/receive', origin).href)
+  const input = b.getByRole('textbox', { name: '4-digit code' })
+  assert.equal(await input.getAttribute('inputmode'), 'numeric')
+  await input.fill('ABCD')
+  assert.equal(await input.inputValue(), '')
+  const received = b.waitForEvent('download', { predicate: download => download.suggestedFilename() === filename,
+    timeout: large ? 600_000 : 55_000 })
+  const empty = large ? null : b.waitForEvent('download', {
+    predicate: download => download.suggestedFilename() === 'direct-empty.bin', timeout: 55_000,
   })
-  await codeInput.fill(code.slice(0, 3))
-  assert.equal(lookups, 0)
-  const automatic = Promise.all([
-    codePage.waitForEvent('download', { predicate: download => download.suggestedFilename() === 'send-snippet.txt' }),
-    codePage.waitForEvent('download', { predicate: download => download.suggestedFilename() === 'empty.bin' }),
-  ])
-  await codeInput.press(code.at(-1))
-  await codePage.getByText('Browser transfer ☕', { exact: true }).waitFor()
-  const [autoFile, emptyFile] = await automatic
-  assert.deepEqual(await readFile(await autoFile.path()), original)
-  assert.equal((await readFile(await emptyFile.path())).length, 0)
-  assert.equal(lookups, 1)
-
-  await page.getByRole('button', { name: 'Activity' }).click()
-  await page.getByRole('button', { name: 'Revoke transfer' }).waitFor()
-  page.once('dialog', dialog => dialog.accept())
-  await page.getByRole('button', { name: 'Revoke transfer' }).click()
-  await page.getByText('Transfer revoked').waitFor()
-  await phone.reload()
-  await phone.getByText('This transfer is unavailable.', { exact: false }).waitFor()
-  assert.equal(await phone.locator('body').evaluate(el => el.scrollWidth), 390)
-  assert.deepEqual(pageErrors, [])
-  console.log('Browser text and file sending, QR rendering, link receive, numeric auto-receive and download, history and revoke passed.')
+  await input.fill(code.slice(0, 3))
+  const start = Date.now()
+  await input.press(code.at(-1))
+  await b.getByText('Direct file transfer ☕', { exact: true }).waitFor({ timeout: 55_000 })
+  const download = await received
+  const path = await download.path()
+  if (fixture) {
+    const elapsed = (Date.now() - start) / 1000
+    assert.equal(await checksum(path), await checksum(fixture))
+    console.log(large + ' MiB over WebRTC in ' + elapsed.toFixed(2) + ' s, including pairing and browser save.')
+  } else {
+    assert.deepEqual(await readFile(path), original)
+    assert.equal((await readFile(await (await empty).path())).length, 0)
+  }
+  await a.getByRole('heading', { name: 'Transfer sent' }).waitFor({ timeout: 20_000 })
+  if (shots) await b.screenshot({ path: join(shots, 'web-mobile.png'), fullPage: true })
+  await a.getByRole('button', { name: 'Activity' }).click()
+  await a.getByText('Sent', { exact: true }).first().waitFor()
+  assert.equal(await b.locator('body').evaluate(el => el.scrollWidth), 390)
+  assert.deepEqual(errors, [])
+  assert.ok(bodies.length)
+  assert.ok(bodies.every(body => !/Direct text transfer|Direct file transfer|direct-test\.txt|direct-large\.bin|direct-empty\.bin/.test(body)))
+  console.log('Direct browser text, link, numeric receive, files, local history and signaling-only HTTP requests passed.')
 } finally {
   await browser.close()
+  if (temporary) await rm(temporary, { recursive: true, force: true })
 }
