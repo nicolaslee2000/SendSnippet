@@ -1,13 +1,11 @@
 package com.sendsnippet.app;
 
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
-
 import org.json.JSONObject;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
@@ -15,16 +13,22 @@ import java.net.NetworkInterface;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
-import java.security.KeyStore;
 import java.security.Principal;
 import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.spec.ECGenParameterSpec;
 import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.json.JSONArray;
 
 import javax.net.ssl.KeyManager;
@@ -95,18 +99,16 @@ final class DirectTcp {
 
     private static synchronized SSLContext serverContext() throws Exception {
         if (serverContext != null) return serverContext;
-        KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
-        keys.load(null);
-        if (!keys.containsAlias(ALIAS)) {
-            KeyPairGenerator generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
-            generator.initialize(new KeyGenParameterSpec.Builder(ALIAS,
-                    KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
-                    .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
-                    .build());
-            generator.generateKeyPair();
-        }
-        X509Certificate certificate = (X509Certificate) keys.getCertificate(ALIAS);
-        PrivateKey key = (PrivateKey) keys.getKey(ALIAS, null);
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        var pair = generator.generateKeyPair();
+        var name = new X500Name("CN=SendSnippet LAN");
+        long now = System.currentTimeMillis();
+        var content = new JcaX509v3CertificateBuilder(name, new BigInteger(128, new SecureRandom()).add(BigInteger.ONE),
+                new Date(now - 60_000), new Date(now + 30L * 86_400_000), name, pair.getPublic())
+                .build(new JcaContentSignerBuilder("SHA256withECDSA").build(pair.getPrivate()));
+        X509Certificate certificate = new JcaX509CertificateConverter().getCertificate(content);
+        PrivateKey key = pair.getPrivate();
         pin = android.util.Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded()),
                 android.util.Base64.NO_WRAP);
         SSLContext context = SSLContext.getInstance("TLS");
