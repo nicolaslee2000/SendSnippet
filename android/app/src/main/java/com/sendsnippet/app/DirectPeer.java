@@ -172,35 +172,6 @@ final class DirectPeer implements AutoCloseable {
         }
     }
 
-    record Lan(String local, String remote) {}
-
-    Lan lan() throws Exception {
-        CompletableFuture<Lan> result = new CompletableFuture<>();
-        connection.getStats(reports -> {
-            var values = reports.getStatsMap();
-            for (var entry : values.values()) {
-                Object selected = entry.getMembers().get("selectedCandidatePairId");
-                if (!(selected instanceof String pairId)) continue;
-                var pair = values.get(pairId);
-                if (pair == null) continue;
-                var localCandidate = values.get(pair.getMembers().get("localCandidateId"));
-                var remoteCandidate = values.get(pair.getMembers().get("remoteCandidateId"));
-                if (localCandidate == null || remoteCandidate == null) continue;
-                String localType = String.valueOf(localCandidate.getMembers().get("candidateType"));
-                String remoteType = String.valueOf(remoteCandidate.getMembers().get("candidateType"));
-                if ("relay".equals(localType) || "relay".equals(remoteType)) continue;
-                Object address = localCandidate.getMembers().getOrDefault("address", localCandidate.getMembers().get("ip"));
-                Object remote = remoteCandidate.getMembers().getOrDefault("address", remoteCandidate.getMembers().get("ip"));
-                if (address instanceof String && remote instanceof String) {
-                    result.complete(new Lan((String) address, (String) remote));
-                    return;
-                }
-            }
-            result.complete(null);
-        });
-        return result.get(2, TimeUnit.SECONDS);
-    }
-
     private boolean open() { return channel != null && channel.state() == DataChannel.State.OPEN; }
     void check() throws IOException {
         if (closed.get() || Thread.currentThread().isInterrupted()) throw new IOException("Transfer stopped.");

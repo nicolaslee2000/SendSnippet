@@ -70,12 +70,13 @@ final class DirectTransfer {
             events.pairing(room);
             peer.connect(id, owner, true, null, room.getLong("expiresAt"));
             events.progress(0, total, "Connected");
-            peer.send(TransferData.json("op", "manifest", "version", 1, "files", manifest, "textBytes", snippet.length));
+            peer.send(TransferData.json("op", "manifest", "version", 1, "files", manifest, "textBytes", snippet.length,
+                    "lanAddresses", total >= MIB ? DirectTcp.localAddresses() : new JSONArray()));
             for (int offset = 0; offset < snippet.length; offset += 16384) {
                 peer.send(Arrays.copyOfRange(snippet, offset, Math.min(offset + 16384, snippet.length)), true);
             }
             JSONObject ready = peer.control("ready");
-            boolean tcp = ready.optBoolean("native") && total >= 1024 * 1024 && offerFastLane(peer);
+            boolean tcp = total >= MIB && offerFastLane(peer, ready.optJSONArray("lanAddresses"));
             if (tcp) {
                 android.util.Log.i("SendSnippet", "Sending over direct local TLS/TCP");
                 events.progress(0, total, "Connected over local TCP");
@@ -135,9 +136,10 @@ final class DirectTransfer {
             JSONObject item = TransferData.json("id", room.getString("id"), "expiresAt", room.getLong("expiresAt"),
                     "text", new String(snippet, StandardCharsets.UTF_8), "files", files);
             events.receiving(new JSONObject(item.toString()));
-            peer.send(TransferData.json("op", "ready", "native", true));
+            peer.send(TransferData.json("op", "ready", "lanAddresses",
+                    total >= MIB ? DirectTcp.localAddresses() : new JSONArray()));
             JSONObject next = peer.control(null);
-            boolean tcp = "tcp".equals(next.optString("op")) && joinFastLane(peer, next);
+            boolean tcp = "tcp".equals(next.optString("op")) && joinFastLane(peer, next, header.optJSONArray("lanAddresses"));
             if (tcp) android.util.Log.i("SendSnippet", "Receiving over direct local TLS/TCP");
             if ("tcp".equals(next.optString("op"))) next = peer.control(null);
             long completed = 0;
@@ -171,23 +173,21 @@ final class DirectTransfer {
         } finally { closeSocket(); }
     }
 
-    private boolean offerFastLane(DirectPeer peer) throws Exception {
+    private boolean offerFastLane(DirectPeer peer, JSONArray remote) throws Exception {
         DirectTcp.Listener listener;
         try {
-            DirectPeer.Lan lan = peer.lan();
-            if (lan == null || DirectTcp.privateAddress(lan.remote()) == null) return false;
-            InetAddress address = DirectTcp.privateAddress(lan.local());
+            InetAddress address = DirectTcp.chooseAddress(remote, null);
             if (address == null) return false;
             listener = new DirectTcp.Listener(address);
         } catch (Exception error) {
-            android.util.Log.d("SendSnippet", "Could not open LAN socket: " + error.getClass().getSimpleName());
+            android.util.Log.d("SendSnippet", "Could not open LAN socket: " + (BuildConfig.DEBUG ? error.getMessage() : error.getClass().getSimpleName()));
             return false;
         }
         try (listener) {
             peer.send(listener.offer());
             try { socket = listener.accept(); }
             catch (Exception error) {
-                android.util.Log.d("SendSnippet", "LAN server handshake ended: " + error.getClass().getSimpleName());
+                android.util.Log.d("SendSnippet", "LAN server handshake ended: " + (BuildConfig.DEBUG ? error.getMessage() : error.getClass().getSimpleName()));
                 closeSocket();
             }
             peer.send(TransferData.json("op", "lane", "tcp", socket != null));
@@ -195,12 +195,11 @@ final class DirectTransfer {
         }
     }
 
-    private boolean joinFastLane(DirectPeer peer, JSONObject offer) throws Exception {
+    private boolean joinFastLane(DirectPeer peer, JSONObject offer, JSONArray remote) throws Exception {
         try {
-            DirectPeer.Lan lan = peer.lan();
-            if (lan != null) socket = DirectTcp.connect(offer, lan.remote());
+            socket = DirectTcp.connect(offer, remote);
         } catch (Exception error) {
-            android.util.Log.d("SendSnippet", "LAN client handshake ended: " + error.getClass().getSimpleName());
+            android.util.Log.d("SendSnippet", "LAN client handshake ended: " + (BuildConfig.DEBUG ? error.getMessage() : error.getClass().getSimpleName()));
             closeSocket();
         }
         boolean accepted = peer.control("lane").optBoolean("tcp");
